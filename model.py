@@ -114,6 +114,225 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    # Mamba specific parameters
+    use_mamba: bool = False
+    d_state: int = 16
+    d_conv: int = 4
+    expand: int = 2
+
+class Mamba(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.d_model = config.n_embd
+        self.d_state = config.d_state
+        self.d_conv = config.d_conv
+        self.expand = config.expand
+        self.d_inner = self.expand * self.d_model
+        self.dt_rank = self.d_inner # Assuming dt_rank is d_inner based on split sizes
+
+        self.in_proj = nn.Linear(self.d_model, self.d_inner * 2, bias=config.bias)
+
+        self.conv1d = nn.Conv1d(
+            in_channels=self.d_inner,
+            out_channels=self.d_inner,
+            bias=config.bias,
+            kernel_size=self.d_conv,
+            groups=self.d_inner,
+            padding=self.d_conv - 1,
+        )
+
+        self.x_proj = nn.Linear(self.d_inner, self.dt_rank + self.d_state + self.d_state, bias=False)
+        self.dt_proj = nn.Linear(self.dt_rank, self.d_inner, bias=True)
+
+        A = torch.arange(1, self.d_state + 1, dtype=torch.float32).repeat(self.d_inner, 1)
+        self.A_log = nn.Parameter(torch.log(A))
+        self.D = nn.Parameter(torch.ones(self.d_inner))
+
+        self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=config.bias)
+
+    def forward(self, x):
+        # x : (B, L, D)
+        B, T, C = x.size()
+
+        x_proj = self.in_proj(x)
+        x_proj, z = x_proj.chunk(2, dim=-1) # (B, T, d_inner) assuming expand=2
+
+        # Conv
+        # x_proj must be (B, C, T) for Conv1d
+        x_proj = x_proj.transpose(1, 2)
+        x_proj = self.conv1d(x_proj)[:, :, :T]
+        x_proj = x_proj.transpose(1, 2)
+
+        x_proj = F.silu(x_proj) # Activation after conv
+
+        x_proj_split = self.x_proj(x_proj)
+
+        # Delta, B, C
+        delta, B_ssm, C_ssm = x_proj_split.split([self.dt_rank, self.d_state, self.d_state], dim=-1)
+
+        # Softplus delta
+        delta = F.softplus(self.dt_proj(delta))
+
+        # SSM
+        A = -torch.exp(self.A_log.float()) # Ensure A is negative for decay
+        y = self.selective_scan(x_proj, delta, A, B_ssm, C_ssm, self.D)
+
+        # Gate
+        y = y * F.silu(z)
+
+        return self.out_proj(y)
+        # A: (d_inner, d_state)
+        # B: (B, L, d_state)
+        # C: (B, L, d_state)
+        # D: (d_inner)
+
+    def selective_scan(self, u, delta, A, B, C, D):
+        # Discretize A and B
+        # A: (d_inner, d_state) -> (B, L, d_inner, d_state) via broadcasting logic in PScan
+        # Optimized PScan expects A_log? No, our pscan_triton expects (B, L, D, N) discretized A
+        
+        # Discretize
+        delta_A = torch.exp(torch.einsum('bld,dn->bldn', delta, A))
+        delta_B_u = torch.einsum('bld,bln,bld->bldn', delta, B, u)
+        
+        # Try Triton Parallel Scan
+        use_triton = False
+        try:
+            from pscan_triton import pscan_triton
+            # pscan_triton expects (B, L, D, N)
+            x = pscan_triton(delta_A, delta_B_u)
+            use_triton = True
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"Triton scan failed, falling back to sequential: {e}")
+
+        if not use_triton:
+            # Fallback to Compiled Sequential Scan
+            batch, L, d_inner, d_state = delta_A.shape
+            x = torch.zeros((batch, d_inner, d_state), device=delta_A.device)
+            xs = []
+            for i in range(L):
+                x = delta_A[:, i] * x + delta_B_u[:, i]
+                xs.append(x)
+            x = torch.stack(xs, dim=1)
+
+        # Output projection y = x * C
+        # x: (B, L, d_inner, d_state)
+        # C: (B, L, d_state) (Wait, C is usually (B, L, N)?)
+        # My C setup: self.x_proj -> C_ssm (B, T, d_state)
+        # Check einsum: 'bldn,bn->bld' -> assumes C is (B, N)?
+        # No, C is time-variant (B, L, N).
+        # In sequential loop: `y = torch.einsum('bdn,bn->bd', x, C[:, i])` -> Correct.
+        # Vectorized: `y = torch.einsum('bldn,bln->bld', x, C)`?
+        
+        # Check C shape passed in.
+        # In forward:
+        # delta, B_ssm, C_ssm = x_proj.split(...)
+        # C_ssm is (B, T, d_state).
+        
+        y = torch.einsum('bldn,bln->bld', x, C)
+        
+        return y + u * D
+
+
+class CausalSelfAttention(nn.Module):
+
+    def __init__(self, config):
+        super().__init__()
+        assert config.n_embd % config.n_head == 0
+        # key, query, value projections for all heads, but in a batch
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
+        # output projection
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        # regularization
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.dropout = config.dropout
+        # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
+        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        if not self.flash:
+            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
+            # causal mask to ensure that attention is only applied to the left in the input sequence
+            self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
+                                        .view(1, 1, config.block_size, config.block_size))
+
+    def forward(self, x):
+        B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
+
+        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
+        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+
+        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+        if self.flash:
+            # efficient attention using Flash Attention CUDA kernels
+            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
+        else:
+            # manual implementation of attention
+            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
+
+        # output projection
+        y = self.resid_dropout(self.c_proj(y))
+        return y
+
+class MLP(nn.Module):
+
+    def __init__(self, config):
+        super().__init__()
+        self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
+        self.gelu    = nn.GELU()
+        self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x):
+        x = self.c_fc(x)
+        x = self.gelu(x)
+        x = self.c_proj(x)
+        x = self.dropout(x)
+        return x
+
+class Block(nn.Module):
+
+    def __init__(self, config):
+        super().__init__()
+        self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
+        if config.use_mamba:
+            self.attn = Mamba(config)
+        else:
+            self.attn = CausalSelfAttention(config)
+        self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
+        self.mlp = MLP(config)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
+        return x
+
+@dataclass
+class GPTConfig:
+    block_size: int = 1024
+    vocab_size: int = 50304 # GPT-2 vocab_size of 50257, padded up to nearest multiple of 64 for efficiency
+    n_layer: int = 12
+    n_head: int = 12
+    n_embd: int = 768
+    dropout: float = 0.0
+    bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    # Mamba specific parameters
+    use_mamba: bool = False
+    d_state: int = 16
+    d_conv: int = 4
+    expand: int = 2
 
 class GPT(nn.Module):
 
@@ -166,6 +385,10 @@ class GPT(nn.Module):
                 torch.nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, Mamba):
+            # initialize Mamba weights closer to identity or appropriate scaling
+            # This is a basic initialization, real mamba might need more care
+            pass
 
     def forward(self, idx, targets=None):
         device = idx.device
